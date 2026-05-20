@@ -323,7 +323,7 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if a.chat.cancel != nil {
 					a.chat.cancel()
 				}
-				a.chat = newChat(a.cfg.AI, a.editor.buf.toString(), selection, a.editor.filepath)
+				a.chat = newChat(a.cfg.AI, a.editor.buf.toString(), selection, a.editor.filepath, a.projectRoot)
 				a.chat.resize(a.width, a.height)
 				a.chatting = true
 				return a, nil
@@ -333,7 +333,7 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				question := a.editor.chatAskQuestion
 				a.editor.chatAskQuestion = ""
 				if len(a.chat.messages) == 0 {
-					a.chat = newChat(a.cfg.AI, a.editor.buf.toString(), "", a.editor.filepath)
+					a.chat = newChat(a.cfg.AI, a.editor.buf.toString(), "", a.editor.filepath, a.projectRoot)
 				} else {
 					// Refresh the document context for any future fresh
 					// chats. The current conversation keeps its history.

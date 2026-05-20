@@ -2112,8 +2112,9 @@ func (e *editor) collapsedSyntaxCols(row int, line []rune, skipAll bool) map[int
 			}
 		}
 	}
+	inTable := isTableRow(line)
 	for _, lk := range linkSpans(line) {
-		expanded := e.mode == modeInsert
+		expanded := e.mode == modeInsert || inTable
 		if !expanded && e.row == row && e.col >= lk.start && e.col < lk.end {
 			expanded = true
 		}

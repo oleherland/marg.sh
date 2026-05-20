@@ -10,7 +10,8 @@
   - [x] Cancel in-flight request. Esc cancels the streaming request via `context.WithCancel`, so closing the overlay no longer leaks a pending API call.
   - [x] Persist the conversation across opens. `gK` (normal mode) or `:ask` reopens the previous chat; `K` (visual) starts fresh against the new selection.
   - [x] Whole-doc question. `gK` opens chat with no selection; `:ask <text>` opens, pre-fills the question, and submits.
-  - [x] `@file.md` mentions in chat input attach the file's contents in an `<attachments>` block. Resolves relative to the current document, supports `~/` and absolute paths. Missing files are silently ignored.
+  - [x] `@file.md` mentions in chat input attach the file's contents in an `<attachments>` block. Resolves relative to the current document, current cwd, `~/`, or absolute paths. The transcript shows an "attached: … · not found: …" line so you immediately see what hit.
+  - [x] `@`-completion popover. As soon as you type `@`, a small file picker opens above the input. Walks the open document's directory recursively (any file type — source code, configs, prose, data formats; binaries are filtered by extension). Same fuzzy ranker as `ctrl+p`. Up/down navigate, tab or enter completes with the highlighted entry, esc closes the popover without closing the chat.
   - [x] Multi-line input. `alt+enter` / `shift+enter` / `ctrl+j` insert a newline; `enter` still sends. The input area grows up to 5 rows, transcript shrinks to fit.
   - [x] Yank reply to clipboard. `ctrl+y` inside the chat copies the latest assistant reply to the OS clipboard.
   - [x] Edit suggestions from chat. `ctrl+e` arms the next send for structured edits — model returns JSON, parsed into the proof pipeline, anchored on the buffer with the same `gA` / `gX` flow. The chat closes once the marks are live.

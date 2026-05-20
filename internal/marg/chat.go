@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -56,6 +58,30 @@ type chat struct {
 	armEdit     bool
 	pendingEdit bool
 
+	// pendingAttachments holds the resolved <attachment> XML for the
+	// in-flight request. Built synchronously when the user submits so we
+	// can also render which files were attached / missed in the transcript.
+	pendingAttachments string
+
+	// projectRoot is where the @-mention autocomplete walks to build its
+	// candidate index. When empty, the cwd is used.
+	projectRoot string
+
+	// mentionIndex is the cached candidate file list for autocomplete.
+	// nil until the user opens the popover for the first time.
+	mentionIndex []string
+
+	// mention popover state. mentionActive=true means a popover is open
+	// above the input. mentionAtIdx is the rune index of the `@` in
+	// c.input that triggered it; mentionQuery is the text after that @
+	// (which narrows the candidate list); mentionResults is the current
+	// top-ranked list and mentionCursor is the selected entry.
+	mentionActive  bool
+	mentionAtIdx   int
+	mentionQuery   string
+	mentionResults []string
+	mentionCursor  int
+
 	// scroll counts rows lifted off the bottom of the transcript window.
 	// 0 means pinned to the tail (latest message visible). Increases as
 	// the user scrolls up to read older messages. Snaps back to 0 every
@@ -63,12 +89,13 @@ type chat struct {
 	scroll int
 }
 
-func newChat(ai AIConfig, document, selection, filepath string) chat {
+func newChat(ai AIConfig, document, selection, filepath, projectRoot string) chat {
 	return chat{
-		ai:        ai,
-		document:  document,
-		selection: selection,
-		filepath:  filepath,
+		ai:          ai,
+		document:    document,
+		selection:   selection,
+		filepath:    filepath,
+		projectRoot: projectRoot,
 	}
 }
 
@@ -80,33 +107,59 @@ func (c *chat) resize(w, h int) {
 func (c chat) update(msg tea.KeyMsg) (chat, tea.Cmd) {
 	key := msg.String()
 
-	// Scroll keys work even while a request is in flight so the user can
-	// re-read earlier turns while waiting on the reply.
-	switch key {
-	case "up":
-		c.scroll++
-		c.clampScroll()
-		return c, nil
-	case "down":
-		c.scroll--
-		c.clampScroll()
-		return c, nil
-	case "ctrl+u":
-		c.scroll += c.transcriptHeight() / 2
-		c.clampScroll()
-		return c, nil
-	case "ctrl+d":
-		c.scroll -= c.transcriptHeight() / 2
-		c.clampScroll()
-		return c, nil
-	case "pgup":
-		c.scroll += c.transcriptHeight()
-		c.clampScroll()
-		return c, nil
-	case "pgdown":
-		c.scroll -= c.transcriptHeight()
-		c.clampScroll()
-		return c, nil
+	// Mention popover takes priority for navigation/completion keys when
+	// it's open. esc closes the popover without closing the chat.
+	if c.mentionActive {
+		switch key {
+		case "up":
+			if c.mentionCursor > 0 {
+				c.mentionCursor--
+			}
+			return c, nil
+		case "down":
+			if c.mentionCursor+1 < len(c.mentionResults) {
+				c.mentionCursor++
+			}
+			return c, nil
+		case "tab", "enter":
+			c.completeMention()
+			return c, nil
+		case "esc":
+			c.closeMention()
+			return c, nil
+		}
+		// Other keys (typing, backspace) fall through to input handling.
+	}
+
+	// Scroll keys (suppressed while mention popover is open so up/down
+	// drive the popover instead of the transcript).
+	if !c.mentionActive {
+		switch key {
+		case "up":
+			c.scroll++
+			c.clampScroll()
+			return c, nil
+		case "down":
+			c.scroll--
+			c.clampScroll()
+			return c, nil
+		case "ctrl+u":
+			c.scroll += c.transcriptHeight() / 2
+			c.clampScroll()
+			return c, nil
+		case "ctrl+d":
+			c.scroll -= c.transcriptHeight() / 2
+			c.clampScroll()
+			return c, nil
+		case "pgup":
+			c.scroll += c.transcriptHeight()
+			c.clampScroll()
+			return c, nil
+		case "pgdown":
+			c.scroll -= c.transcriptHeight()
+			c.clampScroll()
+			return c, nil
+		}
 	}
 
 	if c.sending {
@@ -128,7 +181,12 @@ func (c chat) update(msg tea.KeyMsg) (chat, tea.Cmd) {
 		}
 		c.pendingEdit = c.armEdit
 		c.armEdit = false
+		attXML, attached, missing := resolveMentions(text, c.filepath)
+		c.pendingAttachments = attXML
 		c.messages = append(c.messages, chatMessage{role: "user", content: text})
+		if note := mentionNote(attached, missing); note != "" {
+			c.messages = append(c.messages, chatMessage{role: "note", content: note})
+		}
 		c.input = ""
 		c.err = ""
 		c.sending = true
@@ -142,6 +200,7 @@ func (c chat) update(msg tea.KeyMsg) (chat, tea.Cmd) {
 		// reporting varies — alt+enter is standard in iTerm2, shift+enter
 		// works in some terminals, ctrl+j is the classic ASCII LF fallback.
 		c.input += "\n"
+		c.refreshMentionState()
 	case "ctrl+y":
 		// Yank the most recent assistant reply to the system clipboard so
 		// the user can paste it back into the doc (or anywhere else)
@@ -160,10 +219,12 @@ func (c chat) update(msg tea.KeyMsg) (chat, tea.Cmd) {
 		if len(c.input) > 0 {
 			r := []rune(c.input)
 			c.input = string(r[:len(r)-1])
+			c.refreshMentionState()
 		}
 	default:
 		if len(msg.Runes) > 0 {
 			c.input += string(msg.Runes)
+			c.refreshMentionState()
 		}
 	}
 	return c, nil
@@ -180,6 +241,8 @@ func (c *chat) startStreaming() tea.Cmd {
 	fp := c.filepath
 	ai := c.ai
 	editMode := c.pendingEdit
+	attachments := c.pendingAttachments
+	c.pendingAttachments = ""
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan chatStreamMsg, 16)
@@ -188,7 +251,7 @@ func (c *chat) startStreaming() tea.Cmd {
 
 	go func() {
 		defer close(ch)
-		streamChat(ctx, ai, doc, sel, fp, history, editMode, ch)
+		streamChat(ctx, ai, doc, sel, fp, attachments, history, editMode, ch)
 	}()
 	return readChatStream(ch)
 }
@@ -300,7 +363,7 @@ type chatEditsMsg struct {
 // and returns. The first user turn is wrapped in <document> / <selection>
 // / <question> XML so the model knows the context envelope; later turns
 // are plain text.
-func streamChat(ctx context.Context, ai AIConfig, document, selection, filepath string, history []chatMessage, editMode bool, ch chan<- chatStreamMsg) {
+func streamChat(ctx context.Context, ai AIConfig, document, selection, filepath, attachments string, history []chatMessage, editMode bool, ch chan<- chatStreamMsg) {
 	send := func(m chatStreamMsg) {
 		select {
 		case ch <- m:
@@ -326,7 +389,6 @@ func streamChat(ctx context.Context, ai AIConfig, document, selection, filepath 
 	if len(history) > 0 {
 		question = history[0].content
 	}
-	attachments := loadMentionedAttachments(question, filepath)
 
 	var firstTurn strings.Builder
 	if filepath != "" {
@@ -491,6 +553,22 @@ func (c *chat) overlay(below string) string {
 
 	transcript := c.renderTranscript(contentW, transcriptH)
 
+	// Mention popover paints over the bottom rows of the transcript so it
+	// hugs the input row without disturbing the box's overall geometry.
+	if c.mentionActive {
+		popover := c.renderMentionPopover(contentW)
+		if len(popover) > 0 {
+			start := transcriptH - len(popover)
+			if start < 0 {
+				start = 0
+				popover = popover[:transcriptH]
+			}
+			for i, row := range popover {
+				transcript[start+i] = row
+			}
+		}
+	}
+
 	promptRows := c.renderInputRows(contentW, inputRows)
 
 	body := titleStyled + "\n" + sep + "\n" + strings.Join(transcript, "\n") + "\n" + sep + "\n" + strings.Join(promptRows, "\n")
@@ -563,7 +641,17 @@ func (c *chat) buildRows(contentW int) []string {
 	youStyle := lipgloss.NewStyle().Foreground(colorAccent).Bold(true)
 	claudeStyle := lipgloss.NewStyle().Foreground(colorBoldFg).Bold(true)
 
+	noteStyle := lipgloss.NewStyle().Foreground(colorMuted).Italic(true)
+
 	for i, m := range c.messages {
+		if m.role == "note" {
+			// Notes hug the message above (no separator gap) so they read
+			// as a footer, and skip the role label.
+			for _, line := range wrapForBox(m.content, contentW) {
+				rows = append(rows, padRight(noteStyle.Render(line), contentW))
+			}
+			continue
+		}
 		if i > 0 {
 			rows = append(rows, padRight("", contentW))
 		}
@@ -634,48 +722,71 @@ func previewSelection(s string, width int) string {
 // mentionRegex matches `@path/to/file.md` tokens in the chat input. We
 // allow word characters, dots, dashes, slashes, and tildes — enough for
 // most reasonable filenames without sweeping in punctuation that follows
-// the path. To attach a literal `@` without resolving a file, prefix it
-// with whitespace and an unrecognized character.
+// the path.
 var mentionRegex = regexp.MustCompile(`@([\w\-./~]+)`)
 
-// loadMentionedAttachments scans the question for `@file` tokens, resolves
-// each one relative to the current document's directory (or expands
-// `~/...`), reads the contents, and returns one big <attachment> block per
-// resolved file. Missing files are silently skipped — the user might be
-// using `@something` as plain text.
-func loadMentionedAttachments(question, currentFile string) string {
+// resolveMentions scans the question for `@file` tokens and tries to read
+// each one. For each token it tries, in order: literal `~/` expansion,
+// absolute path, path relative to the current document's directory, path
+// relative to the cwd, and the bare token itself. Returns the
+// <attachment> XML for everything resolved, plus separate basename lists
+// for the transcript note so the user can see which mentions hit and
+// which didn't.
+func resolveMentions(question, currentFile string) (xml string, attached, missing []string) {
 	matches := mentionRegex.FindAllStringSubmatch(question, -1)
 	if len(matches) == 0 {
-		return ""
+		return "", nil, nil
 	}
-	baseDir := ""
+	var baseDir string
 	if currentFile != "" {
 		baseDir = filepath.Dir(currentFile)
 	}
 	home, _ := os.UserHomeDir()
-	seen := map[string]bool{}
+	cwd, _ := os.Getwd()
+
+	seenRaw := map[string]bool{}
+	seenResolved := map[string]bool{}
 	var out strings.Builder
 	for _, m := range matches {
 		raw := m[1]
-		var resolved string
+		if seenRaw[raw] {
+			continue
+		}
+		seenRaw[raw] = true
+
+		var candidates []string
 		switch {
 		case strings.HasPrefix(raw, "~/") && home != "":
-			resolved = filepath.Join(home, raw[2:])
+			candidates = append(candidates, filepath.Join(home, raw[2:]))
 		case filepath.IsAbs(raw):
-			resolved = raw
-		case baseDir != "":
-			resolved = filepath.Join(baseDir, raw)
+			candidates = append(candidates, raw)
 		default:
-			resolved = raw
+			if baseDir != "" {
+				candidates = append(candidates, filepath.Join(baseDir, raw))
+			}
+			if cwd != "" && cwd != baseDir {
+				candidates = append(candidates, filepath.Join(cwd, raw))
+			}
+			candidates = append(candidates, raw)
 		}
-		if seen[resolved] {
+
+		var resolved string
+		var data []byte
+		for _, c := range candidates {
+			b, err := os.ReadFile(c)
+			if err == nil {
+				resolved = c
+				data = b
+				break
+			}
+		}
+		if resolved == "" || seenResolved[resolved] {
+			if resolved == "" {
+				missing = append(missing, raw)
+			}
 			continue
 		}
-		seen[resolved] = true
-		data, err := os.ReadFile(resolved)
-		if err != nil {
-			continue
-		}
+		seenResolved[resolved] = true
 		out.WriteString(`<attachment path="`)
 		out.WriteString(resolved)
 		out.WriteString("\">\n")
@@ -684,6 +795,280 @@ func loadMentionedAttachments(question, currentFile string) string {
 			out.WriteByte('\n')
 		}
 		out.WriteString("</attachment>\n")
+		attached = append(attached, filepath.Base(resolved))
 	}
-	return out.String()
+	return out.String(), attached, missing
+}
+
+// mentionNote builds the one-line transcript blurb summarizing which
+// mentions resolved and which didn't.
+func mentionNote(attached, missing []string) string {
+	if len(attached) == 0 && len(missing) == 0 {
+		return ""
+	}
+	var parts []string
+	if len(attached) > 0 {
+		parts = append(parts, "attached: "+strings.Join(attached, ", "))
+	}
+	if len(missing) > 0 {
+		parts = append(parts, "not found: "+strings.Join(missing, ", "))
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
+// refreshMentionState re-detects the mention popover state from the
+// current input and reranks results. Called after every input mutation.
+func (c *chat) refreshMentionState() {
+	active, atIdx, query := detectMentionAt(c.input)
+	if !active {
+		c.closeMention()
+		return
+	}
+	c.mentionActive = true
+	c.mentionAtIdx = atIdx
+	c.mentionQuery = query
+	if c.mentionIndex == nil {
+		c.mentionIndex = c.buildMentionIndex()
+	}
+	c.mentionResults = c.scoreMentions(query)
+	if c.mentionCursor >= len(c.mentionResults) {
+		c.mentionCursor = 0
+	}
+	if c.mentionCursor < 0 {
+		c.mentionCursor = 0
+	}
+}
+
+func (c *chat) closeMention() {
+	c.mentionActive = false
+	c.mentionResults = nil
+	c.mentionCursor = 0
+	c.mentionQuery = ""
+}
+
+// detectMentionAt scans the input from the end backwards for an `@` that
+// is either at the start of the input or preceded by whitespace, with no
+// whitespace between it and the cursor (which is always at the end). The
+// query is the run of non-space characters after the `@`.
+func detectMentionAt(input string) (active bool, atIdx int, query string) {
+	runes := []rune(input)
+	for i := len(runes) - 1; i >= 0; i-- {
+		r := runes[i]
+		if unicode.IsSpace(r) {
+			return false, 0, ""
+		}
+		if r == '@' {
+			if i == 0 || unicode.IsSpace(runes[i-1]) {
+				return true, i, string(runes[i+1:])
+			}
+			return false, 0, ""
+		}
+	}
+	return false, 0, ""
+}
+
+// buildMentionIndex collects the candidate file list. Prefers the
+// directory of the open document so super-mode users get a relevant
+// neighborhood instead of all of $HOME; falls back to projectRoot, then
+// cwd. Includes any file type the editor can plausibly read — binaries
+// are filtered out by extension so the popover stays useful.
+func (c *chat) buildMentionIndex() []string {
+	root := c.indexRoot()
+	if root == "" {
+		return nil
+	}
+	return collectAttachableFiles(root)
+}
+
+// indexRoot picks the directory the @-mention popover walks. Document
+// directory wins when a file is open; otherwise we fall back to the
+// project root (used in directory mode) and finally the cwd.
+func (c *chat) indexRoot() string {
+	if c.filepath != "" {
+		if dir := filepath.Dir(c.filepath); dir != "" && dir != "." {
+			return dir
+		}
+	}
+	if c.projectRoot != "" {
+		return c.projectRoot
+	}
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+// scoreMentions returns the top-ranked candidate paths for the query.
+// An empty query lists files alphabetically. Reuses fuzzyScore from the
+// picker so the matching feel is identical across the app.
+func (c *chat) scoreMentions(query string) []string {
+	if len(c.mentionIndex) == 0 {
+		return nil
+	}
+	const maxResults = 50
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		out := append([]string(nil), c.mentionIndex...)
+		sort.Slice(out, func(i, j int) bool {
+			return strings.ToLower(out[i]) < strings.ToLower(out[j])
+		})
+		if len(out) > maxResults {
+			out = out[:maxResults]
+		}
+		return out
+	}
+	type scored struct {
+		path  string
+		score int
+	}
+	var hits []scored
+	for _, p := range c.mentionIndex {
+		cand := strings.ToLower(c.mentionDisplay(p))
+		score, ok := fuzzyScore(cand, q)
+		if !ok {
+			continue
+		}
+		hits = append(hits, scored{path: p, score: score})
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return strings.ToLower(hits[i].path) < strings.ToLower(hits[j].path)
+	})
+	out := make([]string, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.path)
+		if len(out) >= maxResults {
+			break
+		}
+	}
+	return out
+}
+
+// mentionDisplay renders a path the way the user would type it: relative
+// to the index root if it lives under it, else just the basename.
+func (c *chat) mentionDisplay(path string) string {
+	if root := c.indexRoot(); root != "" {
+		if rel, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(rel, "..") {
+			return rel
+		}
+	}
+	return filepath.Base(path)
+}
+
+// completeMention replaces the partial @query with the full path of the
+// selected entry (in display form), then closes the popover. A trailing
+// space is added so the user can keep typing the rest of their question.
+func (c *chat) completeMention() {
+	if !c.mentionActive || len(c.mentionResults) == 0 {
+		c.closeMention()
+		return
+	}
+	selected := c.mentionResults[c.mentionCursor]
+	insertion := c.mentionDisplay(selected)
+	runes := []rune(c.input)
+	if c.mentionAtIdx+1 > len(runes) {
+		c.closeMention()
+		return
+	}
+	head := string(runes[:c.mentionAtIdx+1]) // up to and including the `@`
+	c.input = head + insertion + " "
+	c.closeMention()
+}
+
+// nonAttachExtensions is the set of file extensions we skip when
+// indexing for the @-mention popover. Binaries (images, archives,
+// compiled artifacts, fonts, audio/video) would just produce noise if
+// the user accidentally attached one. Source files, configs, prose, and
+// data formats are all in scope.
+var nonAttachExtensions = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".bmp": true, ".ico": true, ".tiff": true, ".heic": true,
+	".pdf": true,
+	".zip": true, ".tar": true, ".gz": true, ".tgz": true, ".bz2": true,
+	".7z": true, ".rar": true, ".xz": true,
+	".exe": true, ".dll": true, ".so": true, ".dylib": true, ".bin": true,
+	".o": true, ".a": true, ".class": true, ".jar": true, ".pyc": true,
+	".dmg": true, ".iso": true, ".pkg": true, ".deb": true, ".rpm": true,
+	".mp3": true, ".mp4": true, ".mov": true, ".avi": true, ".mkv": true,
+	".webm": true, ".wav": true, ".ogg": true, ".flac": true, ".m4a": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".otf": true, ".eot": true,
+	".sqlite": true, ".db": true,
+}
+
+// collectAttachableFiles walks `root` and returns every regular file
+// that's not in a hidden / ignored directory and not a known binary by
+// extension. Used to seed the chat's @-mention popover. Hidden files
+// (dotfiles) are skipped since they're usually noise (.DS_Store) — the
+// user can still attach them by typing the literal path.
+func collectAttachableFiles(root string) []string {
+	var out []string
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := filepath.Base(p)
+		if d.IsDir() {
+			if p != root && (strings.HasPrefix(name, ".") || isIgnoredDir(name)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if nonAttachExtensions[ext] {
+			return nil
+		}
+		out = append(out, p)
+		return nil
+	})
+	return out
+}
+
+// renderMentionPopover paints the popover rows. Called from overlay() to
+// stack on top of the bottom rows of the transcript window so the input
+// stays anchored. Limits to maxPopoverRows entries with a sliding window
+// around the cursor for long lists.
+func (c *chat) renderMentionPopover(contentW int) []string {
+	const maxPopoverRows = 6
+	if !c.mentionActive {
+		return nil
+	}
+	if len(c.mentionResults) == 0 {
+		hint := "@" + c.mentionQuery + "  no matches"
+		if c.mentionIndex == nil {
+			hint = "indexing…"
+		}
+		return []string{
+			padRight(lipgloss.NewStyle().Foreground(colorMuted).Italic(true).Render(hint), contentW),
+		}
+	}
+	rows := len(c.mentionResults)
+	if rows > maxPopoverRows {
+		rows = maxPopoverRows
+	}
+	start := 0
+	if c.mentionCursor >= maxPopoverRows {
+		start = c.mentionCursor - maxPopoverRows + 1
+	}
+	out := make([]string, 0, rows)
+	for i := 0; i < rows; i++ {
+		idx := start + i
+		if idx >= len(c.mentionResults) {
+			break
+		}
+		display := c.mentionDisplay(c.mentionResults[idx])
+		marker := "  "
+		if idx == c.mentionCursor {
+			marker = "▸ "
+		}
+		line := truncate(marker+display, contentW)
+		if idx == c.mentionCursor {
+			out = append(out, padRight(stylePickerCursor.Render(line), contentW))
+		} else {
+			out = append(out, padRight(line, contentW))
+		}
+	}
+	return out
 }
