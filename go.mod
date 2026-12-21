@@ -1,4 +1,4 @@
-module github.com/Gogoro/marg.sh
+module github.com/oleherland/marg.sh
 
 go 1.24.0
 

@@ -2,7 +2,7 @@
 
 A terminal markdown reader/editor. Go + Bubble Tea + Lip Gloss.
 
-Personal open source project. Repo: `github.com/Gogoro/marg.sh`.
+Personal open source project. Repo: `github.com/oleherland/marg.sh`.
 
 ## project layout
 

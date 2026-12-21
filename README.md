@@ -49,7 +49,7 @@ This is an open source side project I made for myself. If you find it useful, yo
 ## install
 
 ```bash
-git clone https://github.com/Gogoro/marg.sh
+git clone https://github.com/oleherland/marg.sh
 cd marg.sh
 go build -o marg .
 mv marg ~/.local/bin/   # or anywhere on $PATH
