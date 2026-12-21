@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/Gogoro/marg.sh/internal/marg"
+	"github.com/oleherland/marg.sh/internal/marg"
 )
 
 func main() {
